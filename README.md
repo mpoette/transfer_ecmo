@@ -6,7 +6,7 @@ Reference code for:
 > M. Poette, S. Mouysset, D. Ruiz, J.-M. Alliot, F. Vardon, V. Minville
 > *AIME 2026 — 24th International Conference on AI in Medicine*, Ottawa, Canada.
 
-This repository contains the experimental pipeline used to compare four learning paradigms (Baseline, Direct, Zero-Shot, Fine-Tuning) on a small VV-ECMO target cohort (`D_E`, n = 148) using a larger source cohort of mechanically ventilated patients (`D_V`, n = 5,731), as well as the SHAP analysis behind the physiological-drift discussion.
+This repository contains the experimental pipeline used to compare four learning paradigms (Baseline, Direct, Zero-Shot, Fine-Tuning) on a small VV-ECMO target cohort using a larger source cohort of mechanically ventilated patients, as well as the SHAP analysis behind the physiological-drift discussion.
 
 ---
 
@@ -48,7 +48,7 @@ Useful flags: `--skip-lstm` for a fast classical-models-only run, `--shap-only` 
 
 ## Methodological notes (companion to the AIME submission)
 
-These notes complement Section 2 of the paper. They give the implementation-level details that would not fit in 5 pages and that some reviewers asked about.
+These notes complement Section 2 of the paper.
 
 ### 1. Class imbalance
 
@@ -67,13 +67,11 @@ Imbalance is handled at training time, not by resampling:
 
 We deliberately avoided SMOTE / minority oversampling: with only ~100 training patients in `D_E`, synthetic samples in a 76-dimensional aggregated feature space tend to inflate test-set AUC without adding generalizable signal, and the literature on small-cohort tabular models is consistent on this point.
 
-### 2. Fine-tuning strategies (one per architecture)
-
-There is no single "fine-tuning" recipe — each model family has its own. We used the following:
+### 2. Fine-tuning strategies
 
 **XGBoost.** `process_type="update"` with `updater="refresh"`, starting from the source booster. This re-walks every existing tree on the target data and updates the leaf values to minimize loss on `D_E`. The tree *structure* learned from `D_V` is preserved; only the predictions are recalibrated. Learning rate is reduced from 0.05 (source training) to 0.02 (fine-tuning) so that the leaf-value updates stay small relative to the number of target patients available. `num_boost_round = 100`.
 
-**Random Forest.** `warm_start=True`, growing 50 additional trees on the target data on top of the 100 source-trained trees (`n_estimators` 100 → 150). The original 100 trees are not modified — only the 50 new ones see `D_E`. Final predictions are the average of all 150 trees, which softly down-weights the source signal while injecting target-specific decisions. Hyperparameters of the new trees match the source forest (`max_depth=10`, `min_samples_split=10`, `min_samples_leaf=5`).
+**Random Forest.** `warm_start=True`, growing 50 additional trees on the target data on top of the 100 source-trained trees. The original 100 trees are not modified, only the 50 new ones see `D_E`. Final predictions are the average of all 150 trees, which softly down-weights the source signal while injecting target-specific decisions. Hyperparameters of the new trees match the source forest (`max_depth=10`, `min_samples_split=10`, `min_samples_leaf=5`).
 
 **LSTM.** *Shallow (partial-unfreezing) fine-tuning*, not full-network fine-tuning. We load the source checkpoint and call `set_trainable_last_k_layers(model, last_k_layers=1, train_linear=True)`, which **freezes the first LSTM layer entirely** and re-trains only (i) the second (top) bidirectional LSTM layer and (ii) the LayerNorm + linear classifier head. With `n_train ≈ 100` target patients, this is the conservative choice: full-network fine-tuning catastrophically forgets the source representations after one or two epochs, while partial unfreezing preserves the low-level physiological encoders learned on `D_V` and lets only the population-specific decision boundary adapt. Optimizer: Adam with `lr = 2e-4` (vs. `1e-3` for source training, i.e. divided by 5), weight decay 0, gradient clipping 0.5, cosine annealing scheduler. Up to 50 epochs, early stopping on stratified internal validation AUC (patience = 8). Source training itself uses the same architecture (2-layer bidirectional LSTM, hidden_size = 128, dropout 0.2, LayerNorm) trained for up to 100 epochs, patience 10, `lr = 1e-3`.
 
@@ -89,7 +87,7 @@ After both training and fine-tuning, the LSTM logits are recalibrated by **Platt
 | Fine-tuning training         | —                     | 100 (`D_E` − 48)      |
 | Target held-out (Direct / Zero-Shot / Fine-Tuning) | — | 48 (fixed across seeds) |
 
-The target test size is **fixed at 48** rather than 30% so that all four paradigms are scored on samples of identical size in every seed, making the seed-to-seed AUC variance directly comparable across paradigms. The 100/48 train/test split corresponds to ≈ 68%/32%, very close to a standard 70/30 partition.
+The target test size is **fixed at 48** (32%) rather than 30% so that all four paradigms are scored on samples of identical size in every seed, making the seed-to-seed AUC variance directly comparable across paradigms. The 100/48 train/test split corresponds to ≈ 68%/32%, very close to a standard 70/30 partition.
 
 For deep models, the 100-patient target training set is further split internally 80/20 (stratified) into a fine-tuning fold (80 patients) and a validation fold (20 patients) used for early stopping and temperature calibration. The 48-patient test set is never seen during training or calibration.
 
@@ -105,10 +103,6 @@ All AUC numbers in Table 2 are reported as `mean ± std` over **100 seeds**. Eac
 - model initialization (`random_state` for sklearn, `seed` for XGBoost, `torch.manual_seed` for the LSTM).
 
 This is what gives non-trivial standard deviations on `D_E` (e.g. `0.67 ± 0.07` for RF Direct): the small target cohort is genuinely sensitive to which 48 patients land in the test set. A single 70/30 split would have produced overconfident point estimates.
-
-### 5. SHAP analysis
-
-Figure 1 reports normalized mean `|SHAP|` per feature, computed independently on each cohort with a Random Forest trained on that cohort (not the source model evaluated on the target). The goal is to characterize *what each cohort's mortality signal looks like in isolation* — not to diagnose transfer failure (the AUC table does that). For each variable we sum the contributions of its four temporal aggregates (mean, sd, min, max) so that the figure stays at the level of physiological variables rather than 76 individual columns.
 
 ---
 
